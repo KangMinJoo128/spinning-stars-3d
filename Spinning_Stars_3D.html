@@ -1,0 +1,1068 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <title>Spinning Stars 3D</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; margin-top: 16px; }
+        canvas { border: 1px solid black; margin-top: 8px; cursor: crosshair; }
+        fieldset { display: inline-block; text-align: left; margin: 4px; padding: 4px 10px; vertical-align: top; }
+        legend { font-weight: bold; }
+        .row { margin: 3px 0; }
+        .row label { margin-right: 4px; }
+        .help { color: #666; font-size: 14px; margin: 4px; }
+        #status { font-size: 14px; color: #333; }
+    </style>
+
+    <!--
+      [설계 및 구현 과정 - 1. 쉐이더 설계]
+      프로그램 객체를 3개 사용함 (Off-Screen 렌더링 강의: "여러 개의 프로그램 객체와 shader가 필요")
+        ① 장면 프로그램: 별·위성·벽을 그림. 단편별 Phong-블린 조명, 텍스처, 환경 맵, 안개를 처리하고
+           mode == 1 이면 조명 없이 한 가지 색만 칠함 (색상으로 선택하기, 투영 그림자에 사용)
+        ② 후광 프로그램: 별 뒤의 반투명 빛무리 원판을 알파 혼합(blending)으로 그림
+        ③ 후처리 프로그램: 텍스처로 렌더링한 장면을 화면 크기 사각형에 입혀 그림
+           (효과 없음 / 소벨 외곽선 / 버퍼 교대를 이용한 잔상)
+    -->
+
+    <!-- ① 장면 프로그램 - 정점 쉐이더 (조명과 음영 강의의 "단편 조명 Shader"를 바탕으로 함) -->
+    <script id="scene-vshader" type="x-shader/x-vertex">
+        attribute vec4 vPosition;   // 정점 위치 (동차 좌표, w = 1)
+        attribute vec4 vNormal;     // 법선 벡터 (방향이므로 w = 0)
+        attribute vec4 vColor;      // 정점 색상 (중심 흰색, 끝 무지개색)
+        attribute vec2 vTexCoord;   // 텍스처 좌표
+
+        uniform mat4 modelViewMatrix;
+        uniform mat4 projectionMatrix;
+        uniform vec4 lightPosition;  // 시점(카메라) 좌표계 기준 광원 위치
+
+        varying vec3 N, L, E;       // 법선, 광원 방향, 관측자 방향 → 단편 쉐이더에서 보간된 값으로 조명 계산
+        varying vec3 R;             // 환경 맵을 찾을 반사 벡터
+        varying vec4 fColor;
+        varying vec2 fTexCoord;
+        varying float fDepth;       // 카메라로부터의 거리 (안개 계산용)
+
+        void main() {
+            vec4 eyePos = modelViewMatrix * vPosition;
+            vec3 pos = eyePos.xyz / eyePos.w;    // 그림자 행렬을 거치면 w ≠ 1 이므로 나눠 줌
+
+            L = normalize(lightPosition.xyz - pos);
+            E = normalize(-pos);                       // 카메라는 원점에 있음
+            N = normalize((modelViewMatrix * vNormal).xyz);
+            R = reflect(pos, N);                       // 이산적 기법 강의의 반사 맵 정점 shader와 같음
+
+            fDepth = -pos.z;
+            fColor = vColor;
+            fTexCoord = vTexCoord;
+            gl_Position = projectionMatrix * eyePos;
+        }
+    </script>
+
+    <!-- ① 장면 프로그램 - 단편 쉐이더 -->
+    <script id="scene-fshader" type="x-shader/x-fragment">
+        precision mediump float;
+
+        varying vec3 N, L, E;
+        varying vec3 R;
+        varying vec4 fColor;
+        varying vec2 fTexCoord;
+        varying float fDepth;
+
+        uniform int mode;               // 0: 조명 계산, 1: 단색 (선택용 색상, 그림자)
+        uniform vec4 flatColor;
+
+        uniform vec4 lightAmbient, lightDiffuse, lightSpecular;
+        uniform float shininess;
+        uniform float emission;         // 선택한 별을 밝게 보이게 하는 방사 항
+
+        uniform bool useTexture;
+        uniform sampler2D texture;      // 텍스처 유닛 0: 체커보드/줄무늬
+        uniform samplerCube texMap;     // 텍스처 유닛 1: 정육면체 환경 맵
+        uniform float reflectivity;     // 0이면 반사 없음
+
+        uniform bool fogOn;
+        uniform float fogNear, fogFar;
+        uniform vec4 fogColor;
+
+        void main() {
+            if (mode == 1) {            // 선택용 오프-스크린 렌더링과 그림자는 조명 없이 칠함
+                gl_FragColor = flatColor;
+                return;
+            }
+
+            vec3 n = normalize(N);
+            vec3 l = normalize(L);
+            vec3 e = normalize(E);
+            vec3 H = normalize(l + e);  // 중간 벡터 (수정 Phong = Phong-블린 모델)
+
+            // 물질의 색 = 정점 색 × 텍스처 색 (텍스처로 색을 "변조")
+            vec4 base = fColor;
+            if (useTexture) base = base * texture2D(texture, fTexCoord);
+
+            vec4 ambient = lightAmbient * base;
+            float Kd = max(dot(l, n), 0.0);
+            vec4 diffuse = Kd * lightDiffuse * base;
+            float Ks = pow(max(dot(n, H), 0.0), shininess);
+            vec4 specular = Ks * lightSpecular;
+            if (dot(l, n) < 0.0) specular = vec4(0.0, 0.0, 0.0, 1.0);
+
+            vec4 color = ambient + diffuse + specular + emission * base;
+
+            // 환경 매핑: 반사 벡터로 정육면체 맵을 찾아 섞음 (거울 같은 별)
+            if (reflectivity > 0.0)
+                color = mix(color, textureCube(texMap, R), reflectivity);
+
+            // 안개: Cs' = f·Cs + (1 − f)·Cf, f는 깊이에 따른 선형 함수
+            if (fogOn) {
+                float f = clamp((fogFar - fDepth) / (fogFar - fogNear), 0.0, 1.0);
+                color = f * color + (1.0 - f) * fogColor;
+            }
+
+            color.a = 1.0;
+            gl_FragColor = color;
+        }
+    </script>
+
+    <!-- ② 후광 프로그램 - 반투명 원판 -->
+    <script id="halo-vshader" type="x-shader/x-vertex">
+        attribute vec4 vPosition;
+        attribute vec4 vColor;      // 알파: 중심 0.6 → 가장자리 0.0
+        uniform mat4 modelViewMatrix;
+        uniform mat4 projectionMatrix;
+        uniform float glow;         // 선택한 별은 후광이 깜빡이도록 알파를 바꿈
+        varying vec4 fColor;
+
+        void main() {
+            gl_Position = projectionMatrix * modelViewMatrix * vPosition;
+            fColor = vec4(vColor.rgb, vColor.a * glow);
+        }
+    </script>
+    <script id="halo-fshader" type="x-shader/x-fragment">
+        precision mediump float;
+        varying vec4 fColor;
+        void main() {
+            gl_FragColor = fColor;
+        }
+    </script>
+
+    <!-- ③ 후처리 프로그램 - 텍스처로 렌더링한 장면을 사각형에 입힘 -->
+    <script id="post-vshader" type="x-shader/x-vertex">
+        attribute vec4 vPosition;
+        attribute vec2 vTexCoord;
+        varying vec2 fTexCoord;
+        void main() {
+            gl_Position = vPosition;
+            fTexCoord = vTexCoord;
+        }
+    </script>
+    <script id="post-fshader" type="x-shader/x-fragment">
+        precision mediump float;
+        varying vec2 fTexCoord;
+        uniform sampler2D texture;      // 이번 프레임 장면 (또는 화면에 그대로 옮길 텍스처)
+        uniform sampler2D prevTexture;  // 버퍼 교대: 이전 프레임까지 쌓인 잔상
+        uniform int effect;             // 0: 그대로 복사, 1: 소벨 외곽선, 2: 잔상
+        uniform float d;                // 텍셀 간격 (1/512)
+
+        void main() {
+            float x = fTexCoord.x;
+            float y = fTexCoord.y;
+
+            if (effect == 1) {
+                // 이산적 기법 강의의 소벨 에지 탐지기
+                vec4 gx = 3.0*texture2D(texture, vec2(x+d, y))
+                        + texture2D(texture, vec2(x+d, y+d))
+                        + texture2D(texture, vec2(x+d, y-d))
+                        - 3.0*texture2D(texture, vec2(x-d, y))
+                        - texture2D(texture, vec2(x-d, y+d))
+                        - texture2D(texture, vec2(x-d, y-d));
+                vec4 gy = 3.0*texture2D(texture, vec2(x, y+d))
+                        + texture2D(texture, vec2(x+d, y+d))
+                        + texture2D(texture, vec2(x-d, y+d))
+                        - 3.0*texture2D(texture, vec2(x, y-d))
+                        - texture2D(texture, vec2(x+d, y-d))
+                        - texture2D(texture, vec2(x-d, y-d));
+                gl_FragColor = vec4(sqrt(gx*gx + gy*gy).rgb, 1.0);
+            } else if (effect == 2) {
+                // 잔상: 지금 장면과 조금 어두워진 이전 잔상 중 밝은 쪽을 남김 → 회전 궤적이 꼬리처럼 남음
+                vec4 now = texture2D(texture, fTexCoord);
+                vec4 before = texture2D(prevTexture, fTexCoord);
+                gl_FragColor = vec4(max(now, before * 0.9).rgb, 1.0);
+            } else {
+                gl_FragColor = texture2D(texture, fTexCoord);
+            }
+        }
+    </script>
+</head>
+<body>
+    <!--
+      [설계 및 구현 과정 - 2. UI 및 상호작용 설계]
+      - 캔버스 클릭: 별을 클릭하면 그 별을 선택(색상으로 선택하기), 빈 곳을 클릭하면 새 별 생성
+      - 슬라이더 / 선택 상자 / 체크박스: 별 모양, 카메라, 조명·재질, 렌더링 옵션
+      - 키보드: Space 방향 전환, C 모두 지우기, Delete 선택한 별 지우기, R 선택한 별만 반대로,
+                방향키 카메라 이동, +/- 확대·축소, P 투영 방식 전환, Esc 선택 해제
+      - 마우스 휠: 카메라 거리 조절
+    -->
+    <fieldset>
+        <legend>새 별</legend>
+        <div class="row">
+            <label for="pointSlider">끝 개수 <b id="pointValue">5</b></label>
+            <input id="pointSlider" type="range" min="3" max="12" step="1" value="5" />
+        </div>
+        <div class="row">
+            <label for="satSlider">위성 개수 <b id="satValue">2</b></label>
+            <input id="satSlider" type="range" min="0" max="3" step="1" value="2" />
+        </div>
+        <div class="row">
+            <label for="colorPicker">색상</label>
+            <input id="colorPicker" type="color" value="#FFC8A2" />
+            <input id="rainbowCheck" type="checkbox" checked />
+            <label for="rainbowCheck">무지개</label>
+        </div>
+    </fieldset>
+
+    <fieldset>
+        <legend>움직임 · 카메라</legend>
+        <div class="row">
+            <label for="speedSlider">회전 속도</label>
+            <input id="speedSlider" type="range" min="0" max="10" step="1" value="3" />
+        </div>
+        <div class="row">
+            <label for="thetaSlider">기울기 θ</label>
+            <input id="thetaSlider" type="range" min="0" max="70" step="1" value="0" />
+            <label for="phiSlider">방위 φ</label>
+            <input id="phiSlider" type="range" min="0" max="360" step="1" value="90" />
+        </div>
+        <div class="row">
+            <label for="radiusSlider">거리</label>
+            <input id="radiusSlider" type="range" min="2" max="9" step="0.1" value="4" />
+            <button id="projButton">원근 투영 (P)</button>
+        </div>
+    </fieldset>
+
+    <fieldset>
+        <legend>조명 · 재질</legend>
+        <div class="row">
+            <input id="lightCheck" type="checkbox" checked /><label for="lightCheck">광원 회전</label>
+            <label for="shineSlider">반짝임</label>
+            <input id="shineSlider" type="range" min="5" max="200" step="1" value="40" />
+        </div>
+        <div class="row">
+            <label for="texSelect">텍스처</label>
+            <select id="texSelect">
+                <option value="0">없음</option>
+                <option value="1" selected>체커보드</option>
+                <option value="2">줄무늬</option>
+            </select>
+            <input id="mirrorCheck" type="checkbox" /><label for="mirrorCheck">거울 반사</label>
+        </div>
+        <div class="row">
+            <input id="haloCheck" type="checkbox" checked /><label for="haloCheck">후광</label>
+            <input id="shadowCheck" type="checkbox" checked /><label for="shadowCheck">그림자</label>
+            <input id="fogCheck" type="checkbox" checked /><label for="fogCheck">안개</label>
+        </div>
+    </fieldset>
+
+    <fieldset>
+        <legend>렌더링</legend>
+        <div class="row">
+            <input id="depthCheck" type="checkbox" checked /><label for="depthCheck">은면 제거 (z-버퍼)</label>
+        </div>
+        <div class="row">
+            <input id="cullCheck" type="checkbox" checked /><label for="cullCheck">후면 제거</label>
+            <input id="clipCheck" type="checkbox" checked /><label for="clipCheck">시야 밖 별 건너뛰기</label>
+        </div>
+        <div class="row">
+            <label for="effectSelect">화면 효과</label>
+            <select id="effectSelect">
+                <option value="0" selected>없음</option>
+                <option value="1">외곽선 (소벨)</option>
+                <option value="2">잔상 (버퍼 교대)</option>
+            </select>
+        </div>
+    </fieldset>
+
+    <div class="row">
+        <button id="directionButton">회전 방향 바꾸기 (Space)</button>
+        <button id="clearButton">모두 지우기 (C)</button>
+        <button id="deleteButton">선택한 별 지우기 (Delete)</button>
+        <button id="reverseButton">선택한 별만 반대로 (R)</button>
+    </div>
+    <p class="help">빈 곳을 클릭하면 별이 생기고, 별을 클릭하면 선택돼요. 방향키로 카메라를 돌리고 휠로 확대해 보세요.</p>
+
+    <canvas id="gl-canvas" width="512" height="512">
+        브라우저가 HTML5 canvas 요소를 지원하지 않습니다.
+    </canvas>
+    <p id="status"></p>
+
+    <script>
+        /* =====================================================================
+         * [설계 및 구현 과정 - 3. 행렬·벡터 함수]
+         * 강의에서 쓰는 MV.js와 같은 이름·같은 동작의 함수만 골라 직접 구현함
+         * (외부 라이브러리 없이 HTML 파일 하나로 실행되도록).
+         * 행렬은 MV.js처럼 행 우선 4×4 배열로 다루고, flatten에서 WebGL이 원하는
+         * 열 우선 Float32Array로 바꿈 (변환 강의: "flatten 함수를 이용하여 열 우선 형식으로 변환").
+         * ===================================================================== */
+        function radians(deg) { return deg * Math.PI / 180.0; }
+        function mat4() { return [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]; }
+        function mult(a, b) {
+            const m = [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]];
+            for (let i = 0; i < 4; i++)
+                for (let j = 0; j < 4; j++)
+                    for (let k = 0; k < 4; k++) m[i][j] += a[i][k] * b[k][j];
+            return m;
+        }
+        function multVec(m, v) {      // 행렬 × vec4
+            const r = [0, 0, 0, 0];
+            for (let i = 0; i < 4; i++)
+                for (let k = 0; k < 4; k++) r[i] += m[i][k] * v[k];
+            return r;
+        }
+        function translate(x, y, z) { const m = mat4(); m[0][3] = x; m[1][3] = y; m[2][3] = z; return m; }
+        function scale(x, y, z) { const m = mat4(); m[0][0] = x; m[1][1] = y; m[2][2] = z; return m; }
+        function rotateX(deg) {
+            const c = Math.cos(radians(deg)), s = Math.sin(radians(deg));
+            return [[1,0,0,0],[0,c,-s,0],[0,s,c,0],[0,0,0,1]];
+        }
+        function rotateZ(deg) {
+            const c = Math.cos(radians(deg)), s = Math.sin(radians(deg));
+            return [[c,-s,0,0],[s,c,0,0],[0,0,1,0],[0,0,0,1]];
+        }
+        function subtract(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+        function dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+        function cross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+        function normalize(v) { const l = Math.sqrt(dot(v, v)); return [v[0]/l, v[1]/l, v[2]/l]; }
+
+        // 관측 강의의 lookAt(eye, at, up): 카메라 프레임의 세 축 u, v, n을 구해 모델-뷰 행렬을 만듦
+        function lookAt(eye, at, up) {
+            const n = normalize(subtract(eye, at));   // 카메라 뒤쪽 방향 (카메라는 -n을 바라봄)
+            const u = normalize(cross(up, n));        // 카메라 오른쪽
+            const v = cross(n, u);                    // 카메라 위쪽
+            return [
+                [u[0], u[1], u[2], -dot(u, eye)],
+                [v[0], v[1], v[2], -dot(v, eye)],
+                [n[0], n[1], n[2], -dot(n, eye)],
+                [0, 0, 0, 1]
+            ];
+        }
+        // 투영 행렬 강의의 원근 투영 정규화 행렬 (α = -(near+far)/(far-near), β = -2·near·far/(far-near))
+        function perspective(fovy, aspect, near, far) {
+            const f = 1.0 / Math.tan(radians(fovy) / 2), d = far - near;
+            return [
+                [f/aspect, 0, 0, 0],
+                [0, f, 0, 0],
+                [0, 0, -(near+far)/d, -2*near*far/d],
+                [0, 0, -1, 0]
+            ];
+        }
+        // 직교 투영 = 중심을 원점으로 이동(T) 후 각 변이 2가 되도록 축소/확대(S)
+        function ortho(left, right, bottom, top, near, far) {
+            return [
+                [2/(right-left), 0, 0, -(left+right)/(right-left)],
+                [0, 2/(top-bottom), 0, -(top+bottom)/(top-bottom)],
+                [0, 0, -2/(far-near), -(far+near)/(far-near)],
+                [0, 0, 0, 1]
+            ];
+        }
+        function flatten(m) {
+            const out = new Float32Array(16);
+            for (let j = 0; j < 4; j++)
+                for (let i = 0; i < 4; i++) out[j*4 + i] = m[i][j];
+            return out;
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 4. 전역 상태]
+         * ===================================================================== */
+        const STAR_SIZE = 0.3;          // 별의 바깥 반지름 (월드 좌표) - 기본 카메라에서 이전 버전(0.18)과 비슷한 크기
+        const WALL_Z = -1.2;            // 그림자가 드리울 뒤쪽 벽의 위치
+        const FOVY = 45, NEAR = 0.5, FAR = 30;
+        const SIZE = 512;               // 캔버스 = 오프-스크린 버퍼 크기
+
+        let gl, canvas;
+        let sceneProgram, haloProgram, postProgram;
+        let buffers = {};               // 정점 속성 버퍼들
+        let stars = [];                 // 별 하나 = { cx, cy, tips, numSat, colors, haloColor, angle, orbit, dir, start, count }
+        let nextId = 1;
+        let selected = null;
+
+        let speed = 3, direction = 1;
+        let numTips = 5, numSat = 2;
+        let camTheta = 0, camPhi = 90, camRadius = 4, usePerspective = true;
+        let lightTime = 0;
+        let texChecker, texStripe, cubeMap;
+        let pickTarget, sceneTarget, trailTextures = [], trailFBO, trailFlag = true;
+        let modelViewMatrix, viewMatrix, projectionMatrix, stack = [];
+        let lastDrawn = 0;
+
+        window.onload = function init() {
+            canvas = document.getElementById("gl-canvas");
+            // alpha: false → 캔버스의 알파값이 HTML 페이지와 합성되지 않게 함
+            // (이산적 기법 강의 "합성과 HTML": WebGL에서는 A < 1 이면 픽셀이 페이지와 섞임)
+            gl = canvas.getContext("webgl", { alpha: false });
+            if (!gl) { alert("WebGL을 사용할 수 없습니다."); return; }
+
+            sceneProgram = createProgram("scene-vshader", "scene-fshader");
+            haloProgram  = createProgram("halo-vshader", "halo-fshader");
+            postProgram  = createProgram("post-vshader", "post-fshader");
+
+            gl.viewport(0, 0, SIZE, SIZE);
+            gl.clearColor(0.05, 0.05, 0.15, 1.0);
+
+            ["pos", "normal", "color", "tex", "haloPos", "haloColor", "quadPos", "quadTex"].forEach(
+                name => buffers[name] = gl.createBuffer());
+
+            // 후처리용 화면 크기 사각형 (삼각형 2개) - 클립 좌표 그대로 사용
+            setBuffer("quadPos", [-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]);
+            setBuffer("quadTex", [0,0, 1,0, 1,1, 0,0, 1,1, 0,1]);
+
+            initTextures();
+            initRenderTargets();
+
+            gl.useProgram(sceneProgram);
+            gl.uniform1i(gl.getUniformLocation(sceneProgram, "texture"), 0);
+            gl.uniform1i(gl.getUniformLocation(sceneProgram, "texMap"), 1);
+            gl.uniform4fv(gl.getUniformLocation(sceneProgram, "lightAmbient"),  [0.25, 0.25, 0.3, 1.0]);
+            gl.uniform4fv(gl.getUniformLocation(sceneProgram, "lightDiffuse"),  [1.0, 1.0, 1.0, 1.0]);
+            gl.uniform4fv(gl.getUniformLocation(sceneProgram, "lightSpecular"), [1.0, 1.0, 1.0, 1.0]);
+            gl.uniform4fv(gl.getUniformLocation(sceneProgram, "fogColor"), [0.05, 0.05, 0.15, 1.0]);
+            gl.useProgram(postProgram);
+            gl.uniform1i(gl.getUniformLocation(postProgram, "texture"), 2);
+            gl.uniform1i(gl.getUniformLocation(postProgram, "prevTexture"), 3);
+            gl.uniform1f(gl.getUniformLocation(postProgram, "d"), 1.0 / SIZE);
+
+            initEvents();
+
+            addStar(0.0, 0.0);    // 처음 화면이 비어 있지 않도록 가운데에 별 하나
+            render();
+        };
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 5. 3D 별 메시 생성]
+         * 이전 버전의 평면 별(중심 + 둘레 2n개 점)을 앞뒤로 부풀려 "양면 피라미드" 별로 만듦.
+         *   - 둘레 점은 z = 0, 앞 꼭짓점 F = (0,0,+h), 뒤 꼭짓점 B = (0,0,-h)
+         *   - 앞면 삼각형 (F, a, b), 뒷면 삼각형 (B, b, a): 바깥에서 봤을 때 반시계 방향(외향 다각형)이
+         *     되도록 순서를 정함 → 후면 제거(culling)가 올바르게 동작
+         *   - 면마다 법선 n = (a − F) × (b − F) 를 외적으로 구함 (조명과 음영 강의 "삼각형의 법선")
+         *   - 텍스처 좌표는 x, y 좌표로부터 계산 (평면 투영 방식의 매핑)
+         * 별 메시는 반지름 1인 "심볼(프로토타입)"로 만들고, 크기·위치는 인스턴스 변환으로 정함.
+         * ===================================================================== */
+        function buildStarMesh(star, P, Nm, C, T) {
+            const n = star.tips, h = 0.35, inner = 0.45;
+            const rim = [];
+            for (let i = 0; i < 2 * n; i++) {
+                const angle = Math.PI / 2 + i * Math.PI / n;
+                const r = (i % 2 === 0) ? 1.0 : inner;
+                rim.push([r * Math.cos(angle), r * Math.sin(angle), 0.0]);
+            }
+            const F = [0, 0, h], B = [0, 0, -h], white = [1, 1, 1, 1];
+
+            function tri(p0, p1, p2, c0, c1, c2) {
+                const nv = normalize(cross(subtract(p1, p0), subtract(p2, p0)));
+                [[p0, c0], [p1, c1], [p2, c2]].forEach(([p, c]) => {
+                    P.push(p[0], p[1], p[2], 1.0);
+                    Nm.push(nv[0], nv[1], nv[2], 0.0);
+                    C.push(...c);
+                    T.push((p[0] + 1) * 1.5, (p[1] + 1) * 1.5);   // 텍스처를 3번 반복 (REPEAT)
+                });
+            }
+            for (let i = 0; i < 2 * n; i++) {
+                const j = (i + 1) % (2 * n);
+                tri(F, rim[i], rim[j], white, star.colors[i], star.colors[j]);   // 앞면
+                tri(B, rim[j], rim[i], white, star.colors[j], star.colors[i]);   // 뒷면
+            }
+        }
+
+        // 그림자를 받을 뒤쪽 벽 (큰 사각형 하나, 법선 +z)
+        function buildWall(P, Nm, C, T) {
+            const s = 8, z = WALL_Z, c = [0.15, 0.15, 0.35, 1.0];
+            const v = [[-s,-s], [s,-s], [s,s], [-s,-s], [s,s], [-s,s]];
+            v.forEach(([x, y]) => { P.push(x, y, z, 1); Nm.push(0, 0, 1, 0); C.push(...c); T.push(0, 0); });
+        }
+
+        // 후광: 중심 알파 0.6 → 가장자리 알파 0 인 원판 (반지름 1.9)
+        function buildHalo(star, P, C) {
+            const seg = 40, c = star.haloColor;
+            for (let i = 0; i < seg; i++) {
+                const a0 = 2 * Math.PI * i / seg, a1 = 2 * Math.PI * (i + 1) / seg;
+                P.push(0, 0, 0, 1,  1.9*Math.cos(a0), 1.9*Math.sin(a0), 0, 1,  1.9*Math.cos(a1), 1.9*Math.sin(a1), 0, 1);
+                C.push(c[0], c[1], c[2], 0.6,  c[0], c[1], c[2], 0.0,  c[0], c[1], c[2], 0.0);
+            }
+        }
+
+        // 별이 생기거나 지워지면 모든 정점 데이터를 다시 만들어 GPU로 보냄
+        function rebuildBuffers() {
+            const P = [], Nm = [], C = [], T = [], HP = [], HC = [];
+            buildWall(P, Nm, C, T);
+            stars.forEach(star => {
+                star.start = P.length / 4;
+                buildStarMesh(star, P, Nm, C, T);
+                star.count = P.length / 4 - star.start;
+                star.haloStart = HP.length / 4;
+                buildHalo(star, HP, HC);
+                star.haloCount = HP.length / 4 - star.haloStart;
+            });
+            setBuffer("pos", P); setBuffer("normal", Nm); setBuffer("color", C); setBuffer("tex", T);
+            setBuffer("haloPos", HP); setBuffer("haloColor", HC);
+        }
+
+        function addStar(cx, cy) {
+            const useRainbow = document.getElementById("rainbowCheck").checked;
+            const baseColor = hexToColor(document.getElementById("colorPicker").value);
+            const colors = [];
+            for (let i = 0; i < 2 * numTips; i++)
+                colors.push(useRainbow ? hueToColor(i / (2 * numTips)) : baseColor);
+            stars.push({
+                id: nextId++, cx: cx, cy: cy, tips: numTips, numSat: numSat, colors: colors,
+                haloColor: useRainbow ? [1.0, 0.95, 0.8] : baseColor,
+                angle: 0, orbit: 0, dir: 1       // 별마다 자기 각도를 가짐 → 새 별은 항상 끝이 위를 향한 채 생김
+            });
+            rebuildBuffers();
+        }
+
+        function removeStar(star) {
+            stars = stars.filter(s => s !== star);
+            if (selected === star) selected = null;
+            rebuildBuffers();
+        }
+
+        function clearStars() {
+            stars = [];
+            selected = null;
+            rebuildBuffers();
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 6. 계층 구조 (장면 그래프)]
+         * 별 하나를 left-child right-sibling 트리로 표현함 (계층적 구조 강의의 createNode / traverse).
+         *
+         *   중심(root: 위치 이동) ── child ──▶ 별 몸체(자전) ── sibling ──▶ 위성1 ── sibling ──▶ 위성2 …
+         *                                                                   │child
+         *                                                                   ▼
+         *                                                                  달1
+         * 위성은 별 몸체의 형제라서 몸체의 자전과 상관없이 따로 공전하고,
+         * 달은 위성의 자식이라서 위성을 따라다니며 다시 그 주위를 돎 (로봇 팔의 M = Rb·Tlu·Rlu …와 같은 원리).
+         * ===================================================================== */
+        function createNode(transform, render, sibling, child) {
+            return { transform: transform, render: render, sibling: sibling, child: child };
+        }
+
+        function buildTree(star, draw) {
+            // 별 몸체: 자전 후 크기 조정 (인스턴스 변환 M = T·R·S 중 R·S 부분)
+            const body = createNode(mult(rotateZ(star.angle), scale(STAR_SIZE, STAR_SIZE, STAR_SIZE)), draw, null, null);
+
+            let prev = body;
+            for (let k = 0; k < star.numSat; k++) {
+                const orbitAngle = star.orbit + 360 * k / star.numSat;
+                const moon = createNode(
+                    mult(rotateZ(star.orbit * 3), mult(translate(2.2, 0, 0), scale(0.45, 0.45, 0.45))),
+                    draw, null, null);
+                // 궤도면을 60도 기울여 3D 공간에서 도는 것이 보이게 함
+                const sat = createNode(
+                    mult(mult(rotateX(60), rotateZ(orbitAngle)),
+                         mult(translate(0.62, 0, 0), mult(rotateZ(-2 * star.angle), scale(0.1, 0.1, 0.1)))),
+                    draw, null, moon);
+                prev.sibling = sat;
+                prev = sat;
+            }
+            return createNode(translate(star.cx, star.cy, 0), null, null, body);
+        }
+
+        // 전위 순회: 노드 행렬을 곱하기 전에 모델-뷰 행렬을 스택에 저장하고, 자식을 그린 뒤 꺼내서 형제에게 적용
+        function traverse(node) {
+            if (node == null) return;
+            stack.push(modelViewMatrix);
+            modelViewMatrix = mult(modelViewMatrix, node.transform);
+            if (node.render) node.render();
+            if (node.child != null) traverse(node.child);
+            modelViewMatrix = stack.pop();
+            if (node.sibling != null) traverse(node.sibling);
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 7. 카메라와 투영]
+         * 카메라는 원점을 바라보며 반지름 r인 구 위를 움직임 (관측 강의 perspective2 예제의 eye 식).
+         * θ = 0이면 eye = (0, 0, r) → 이전 버전처럼 별을 정면에서 보게 됨.
+         * ===================================================================== */
+        function cameraEye() {
+            const t = radians(camTheta), p = radians(camPhi);
+            return [camRadius * Math.sin(t) * Math.cos(p),
+                    camRadius * Math.sin(t) * Math.sin(p),
+                    camRadius * Math.cos(t)];
+        }
+        function updateCamera() {
+            viewMatrix = lookAt(cameraEye(), [0, 0, 0], [0, 1, 0]);
+            if (usePerspective) {
+                projectionMatrix = perspective(FOVY, canvas.width / canvas.height, NEAR, FAR);
+            } else {
+                // 거리 r에서 원근 투영과 같은 크기로 보이도록 직교 투영의 관측 볼륨을 정함
+                const s = camRadius * Math.tan(radians(FOVY / 2));
+                projectionMatrix = ortho(-s, s, -s, s, NEAR, FAR);
+            }
+        }
+
+        /* 클릭한 화면 위치 → 별을 놓을 월드 좌표 (z = 0 평면)
+         * 카메라 프레임(u, v, n)을 이용해 클릭한 점을 지나는 투사선을 만들고 z = 0 평면과의 교점을 구함.
+         * 원근 투영: 투사선이 투영 중심(eye)에서 출발 / 직교 투영: 투사선이 모두 -n 방향으로 평행 */
+        function screenToWorld(xn, yn) {
+            const eye = cameraEye();
+            const n = normalize(eye), u = normalize(cross([0, 1, 0], n)), v = cross(n, u);
+            const s = Math.tan(radians(FOVY / 2));
+            let origin, dirv;
+            if (usePerspective) {
+                origin = eye;
+                dirv = [0, 1, 2].map(i => -n[i] + xn * s * u[i] + yn * s * v[i]);
+            } else {
+                origin = [0, 1, 2].map(i => eye[i] + camRadius * s * (xn * u[i] + yn * v[i]));
+                dirv = [-n[0], -n[1], -n[2]];
+            }
+            if (Math.abs(dirv[2]) < 1e-6) return null;
+            const t = -origin[2] / dirv[2];
+            if (t < 0) return null;
+            return [origin[0] + t * dirv[0], origin[1] + t * dirv[1]];
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 8. 시야 밖 별 건너뛰기 (클리핑 강의)]
+         * 별(위성 포함)을 감싸는 축정렬 경계 상자의 8개 꼭짓점을 클립 좌표로 바꾸고,
+         * 각 꼭짓점의 6비트 outcode(Cohen-Sutherland 3D 확장)를 구함.
+         * 모든 꼭짓점 outcode의 비트 AND가 0이 아니면 → 모두 같은 면의 바깥 → 그리지 않음(reject).
+         * ===================================================================== */
+        function outcode(p) {   // p = [x, y, z, w] (클립 좌표, 관측 볼륨은 -w ≤ x, y, z ≤ w)
+            let code = 0;
+            if (p[1] >  p[3]) code |= 1;    // 위
+            if (p[1] < -p[3]) code |= 2;    // 아래
+            if (p[0] >  p[3]) code |= 4;    // 오른쪽
+            if (p[0] < -p[3]) code |= 8;    // 왼쪽
+            if (p[2] >  p[3]) code |= 16;   // far 뒤
+            if (p[2] < -p[3]) code |= 32;   // near 앞
+            return code;
+        }
+        function isVisible(star, pv) {
+            const r = star.numSat > 0 ? 1.0 : STAR_SIZE;
+            let all = 63;
+            for (const dx of [-r, r]) for (const dy of [-r, r]) for (const dz of [-r, r])
+                all &= outcode(multVec(pv, [star.cx + dx, star.cy + dy, dz, 1]));
+            return all === 0;
+        }
+
+        // 투영 그림자 행렬: 광원을 원점으로 옮김 → 평면 z = WALL_Z 로 원근 투영 → 원위치 (M = T(l)·P·T(-l))
+        function shadowMatrix(l) {
+            const m = mat4();
+            m[3][2] = 1.0 / (WALL_Z - l[2]);
+            m[3][3] = 0;
+            return mult(translate(l[0], l[1], l[2]), mult(m, translate(-l[0], -l[1], -l[2])));
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 9. 렌더링]
+         * ===================================================================== */
+        function render() {
+            const step = speed * 0.573;     // 이전 버전과 같은 속도 (speed × 0.01 rad/프레임)
+            stars.forEach(s => {
+                s.angle += step * direction * s.dir;
+                s.orbit += step * 0.7;
+            });
+            if (document.getElementById("lightCheck").checked) lightTime += 0.01;
+            updateCamera();
+
+            const effect = parseInt(document.getElementById("effectSelect").value);
+            if (effect === 0) {
+                // 효과가 없으면 바로 화면(기본 프레임 버퍼)에 그림 → 브라우저의 반앨리어싱이 적용됨
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                drawScene();
+            } else {
+                // 텍스처로 렌더링: 장면을 오프-스크린 텍스처에 그린 뒤 후처리
+                gl.bindFramebuffer(gl.FRAMEBUFFER, sceneTarget.fbo);
+                drawScene();
+                postProcess(effect);
+            }
+            updateStatus();
+            requestAnimationFrame(render);
+        }
+
+        function drawScene() {
+            gl.viewport(0, 0, SIZE, SIZE);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            document.getElementById("depthCheck").checked ? gl.enable(gl.DEPTH_TEST) : gl.disable(gl.DEPTH_TEST);
+            document.getElementById("cullCheck").checked ? gl.enable(gl.CULL_FACE) : gl.disable(gl.CULL_FACE);
+            gl.disable(gl.BLEND);
+
+            useProgramWith(sceneProgram, [["vPosition", "pos", 4], ["vNormal", "normal", 4],
+                                          ["vColor", "color", 4], ["vTexCoord", "tex", 2]]);
+            const loc = name => gl.getUniformLocation(sceneProgram, name);
+
+            // 광원: 월드 좌표에서 별들 앞쪽을 원을 그리며 돌고, 시점 좌표로 바꿔 쉐이더에 넘김
+            const lightWorld = [2.2 * Math.cos(lightTime), 2.2 * Math.sin(lightTime) + 0.8, 4.0, 1.0];
+            gl.uniform4fv(loc("lightPosition"), multVec(viewMatrix, lightWorld));
+            gl.uniformMatrix4fv(loc("projectionMatrix"), false, flatten(projectionMatrix));
+            gl.uniform1f(loc("shininess"), parseFloat(document.getElementById("shineSlider").value));
+            gl.uniform1i(loc("fogOn"), document.getElementById("fogCheck").checked ? 1 : 0);
+            gl.uniform1f(loc("fogNear"), camRadius - 0.5);
+            gl.uniform1f(loc("fogFar"), camRadius + 5.0);
+
+            const texMode = parseInt(document.getElementById("texSelect").value);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, texMode === 2 ? texStripe : texChecker);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_CUBE_MAP, cubeMap);
+
+            // (1) 뒤쪽 벽
+            gl.uniform1i(loc("mode"), 0);
+            gl.uniform1i(loc("useTexture"), 0);
+            gl.uniform1f(loc("reflectivity"), 0.0);
+            gl.uniform1f(loc("emission"), 0.0);
+            gl.uniformMatrix4fv(loc("modelViewMatrix"), false, flatten(viewMatrix));
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            // (2) 투영 그림자: 같은 별 트리를 그림자 행렬을 거쳐 검은색으로 한 번 더 그림
+            if (document.getElementById("shadowCheck").checked) {
+                gl.disable(gl.CULL_FACE);              // 평면으로 눌리면 앞뒤가 뒤집힐 수 있음
+                gl.enable(gl.POLYGON_OFFSET_FILL);     // 벽과 깊이가 같아 깜빡이지 않도록 다각형 오프셋 사용
+                gl.polygonOffset(-1.0, -2.0);
+                gl.uniform1i(loc("mode"), 1);
+                gl.uniform4fv(loc("flatColor"), [0.02, 0.02, 0.06, 1.0]);
+                const sm = mult(viewMatrix, shadowMatrix(lightWorld));
+                stars.forEach(star => {
+                    modelViewMatrix = sm;
+                    traverse(buildTree(star, () => drawMesh(star)));
+                });
+                gl.disable(gl.POLYGON_OFFSET_FILL);
+                if (document.getElementById("cullCheck").checked) gl.enable(gl.CULL_FACE);
+            }
+
+            // (3) 별 본체 (조명 + 텍스처 + 환경 맵 + 안개)
+            gl.uniform1i(loc("mode"), 0);
+            gl.uniform1i(loc("useTexture"), texMode > 0 ? 1 : 0);
+            gl.uniform1f(loc("reflectivity"), document.getElementById("mirrorCheck").checked ? 0.45 : 0.0);
+            const pv = mult(projectionMatrix, viewMatrix);
+            const clipOn = document.getElementById("clipCheck").checked;
+            const visible = stars.filter(s => !clipOn || isVisible(s, pv));
+            lastDrawn = visible.length;
+            visible.forEach(star => {
+                gl.uniform1f(loc("emission"), star === selected ? 0.35 + 0.25 * Math.sin(lightTime * 20) : 0.0);
+                modelViewMatrix = viewMatrix;
+                traverse(buildTree(star, () => drawMesh(star)));
+            });
+
+            // (4) 후광: 알파 혼합. 투명한 다각형은 깊이 버퍼를 읽기만 하고(depthMask false),
+            //     순서 의존성을 없애려고 먼 별부터 그림 (화가 알고리즘 / 깊이 정렬)
+            if (document.getElementById("haloCheck").checked) drawHalos(visible);
+        }
+
+        function drawMesh(star) {
+            gl.uniformMatrix4fv(gl.getUniformLocation(sceneProgram, "modelViewMatrix"), false, flatten(modelViewMatrix));
+            gl.drawArrays(gl.TRIANGLES, star.start, star.count);
+        }
+
+        function drawHalos(visible) {
+            useProgramWith(haloProgram, [["vPosition", "haloPos", 4], ["vColor", "haloColor", 4]]);
+            const sorted = visible.map(s => ({ s: s, z: multVec(viewMatrix, [s.cx, s.cy, 0, 1])[2] }))
+                                  .sort((a, b) => a.z - b.z);     // 시점 좌표의 z가 작을수록(더 멀수록) 먼저
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+            gl.disable(gl.CULL_FACE);
+            gl.uniformMatrix4fv(gl.getUniformLocation(haloProgram, "projectionMatrix"), false, flatten(projectionMatrix));
+            sorted.forEach(({ s }) => {
+                const mv = mult(viewMatrix, mult(translate(s.cx, s.cy, 0), scale(STAR_SIZE, STAR_SIZE, STAR_SIZE)));
+                gl.uniformMatrix4fv(gl.getUniformLocation(haloProgram, "modelViewMatrix"), false, flatten(mv));
+                gl.uniform1f(gl.getUniformLocation(haloProgram, "glow"),
+                             s === selected ? 1.0 + 0.6 * Math.sin(lightTime * 20) : 1.0);
+                gl.drawArrays(gl.TRIANGLES, s.haloStart, s.haloCount);
+            });
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 10. 후처리 (텍스처로 렌더링 + 버퍼 교대)]
+         *   소벨: 장면 텍스처 → 소벨 쉐이더 → 화면
+         *   잔상: 장면 텍스처 + 잔상 텍스처 A → 잔상 텍스처 B 에 렌더링 → B를 화면에 복사 → 다음 프레임은 A, B 역할 교환
+         * ===================================================================== */
+        function postProcess(effect) {
+            useProgramWith(postProgram, [["vPosition", "quadPos", 2], ["vTexCoord", "quadTex", 2]]);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.CULL_FACE);
+            const effectLoc = gl.getUniformLocation(postProgram, "effect");
+
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, sceneTarget.texture);
+
+            if (effect === 2) {
+                const src = trailTextures[trailFlag ? 0 : 1], dst = trailTextures[trailFlag ? 1 : 0];
+                gl.bindFramebuffer(gl.FRAMEBUFFER, trailFBO);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dst, 0);
+                gl.activeTexture(gl.TEXTURE3);
+                gl.bindTexture(gl.TEXTURE_2D, src);
+                gl.uniform1i(effectLoc, 2);
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.activeTexture(gl.TEXTURE2);
+                gl.bindTexture(gl.TEXTURE_2D, dst);
+                gl.uniform1i(effectLoc, 0);
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+                trailFlag = !trailFlag;           // 버퍼 교환
+            } else {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.uniform1i(effectLoc, 1);
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+            }
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 11. 색상으로 선택하기 (Off-Screen 렌더링 강의 pickCube)]
+         * 마우스를 누르면 별마다 고유한 색(id를 R, G 성분에 담음)으로 조명 없이 오프-스크린 FBO에 그리고,
+         * gl.readPixels로 마우스 아래 픽셀 색을 읽어 별 id로 되돌림. 위성·달을 눌러도 그 별이 선택됨.
+         * 아무 별도 없으면(배경 = 0) 그 자리에 새 별을 만듦.
+         * ===================================================================== */
+        function pick(px, py) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, pickTarget.fbo);
+            gl.viewport(0, 0, SIZE, SIZE);
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            gl.enable(gl.DEPTH_TEST);
+            gl.disable(gl.CULL_FACE);
+            gl.disable(gl.BLEND);
+            useProgramWith(sceneProgram, [["vPosition", "pos", 4], ["vNormal", "normal", 4],
+                                          ["vColor", "color", 4], ["vTexCoord", "tex", 2]]);
+            gl.uniform1i(gl.getUniformLocation(sceneProgram, "mode"), 1);
+            gl.uniformMatrix4fv(gl.getUniformLocation(sceneProgram, "projectionMatrix"), false, flatten(projectionMatrix));
+            stars.forEach(star => {
+                gl.uniform4fv(gl.getUniformLocation(sceneProgram, "flatColor"),
+                              [(star.id % 256) / 255, Math.floor(star.id / 256) / 255, 0, 1]);
+                modelViewMatrix = viewMatrix;
+                traverse(buildTree(star, () => drawMesh(star)));
+            });
+            const color = new Uint8Array(4);
+            gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, color);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.clearColor(0.05, 0.05, 0.15, 1.0);
+            const id = color[0] + 256 * color[1];
+            return stars.find(s => s.id === id) || null;
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 12. 텍스처와 오프-스크린 버퍼 초기화]
+         * ===================================================================== */
+        function initTextures() {
+            // 버퍼와 텍스쳐 매핑 강의의 체커보드 이미지 - 완전한 검정 대신 밝은 회색(150)을 써서
+            // 별 색이 너무 어두워지지 않게 함. 줄무늬는 같은 방식으로 i 방향만 번갈아 칠함.
+            const texSize = 64, numChecks = 8;
+            const checker = new Uint8Array(4 * texSize * texSize), stripe = new Uint8Array(4 * texSize * texSize);
+            for (let i = 0; i < texSize; i++) {
+                for (let j = 0; j < texSize; j++) {
+                    const patchx = Math.floor(i / (texSize / numChecks));
+                    const patchy = Math.floor(j / (texSize / numChecks));
+                    const c1 = (patchx % 2 ^ patchy % 2) ? 255 : 150;
+                    const c2 = (patchx % 2) ? 255 : 150;
+                    for (let k = 0; k < 3; k++) {
+                        checker[4*i*texSize + 4*j + k] = c1;
+                        stripe[4*i*texSize + 4*j + k] = c2;
+                    }
+                    checker[4*i*texSize + 4*j + 3] = 255;
+                    stripe[4*i*texSize + 4*j + 3] = 255;
+                }
+            }
+            texChecker = configureTexture(checker, texSize);
+            texStripe = configureTexture(stripe, texSize);
+
+            // 정육면체 환경 맵: 각 면이 한 텍셀짜리 밤하늘 색 (이산적 기법 강의 예제와 같은 구조)
+            const faces = [
+                [gl.TEXTURE_CUBE_MAP_POSITIVE_X, [120, 70, 220, 255]],   // 보라
+                [gl.TEXTURE_CUBE_MAP_NEGATIVE_X, [40, 130, 230, 255]],   // 파랑
+                [gl.TEXTURE_CUBE_MAP_POSITIVE_Y, [255, 220, 120, 255]],  // 금색
+                [gl.TEXTURE_CUBE_MAP_NEGATIVE_Y, [20, 20, 70, 255]],     // 남색
+                [gl.TEXTURE_CUBE_MAP_POSITIVE_Z, [230, 100, 180, 255]],  // 분홍
+                [gl.TEXTURE_CUBE_MAP_NEGATIVE_Z, [60, 210, 200, 255]]    // 청록
+            ];
+            cubeMap = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_CUBE_MAP, cubeMap);
+            faces.forEach(([target, rgba]) =>
+                gl.texImage2D(target, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba)));
+            gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+
+        function configureTexture(image, size) {
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, image);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+            return texture;
+        }
+
+        // 빈 텍스처 + (필요하면 깊이 렌더 버퍼)를 붙인 프레임 버퍼 객체 생성
+        function createRenderTarget(withDepth) {
+            const texture = createEmptyTexture();
+            const fbo = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            if (withDepth) {
+                // 은면 제거를 위해 렌더 버퍼에 깊이 버퍼를 반드시 부착 (Off-Screen 렌더링 강의)
+                const rb = gl.createRenderbuffer();
+                gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+                gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, SIZE, SIZE);
+                gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+            }
+            if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+                console.error("Frame Buffer Not Complete");
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            return { fbo: fbo, texture: texture };
+        }
+        function createEmptyTexture() {
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SIZE, SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            return t;
+        }
+        function initRenderTargets() {
+            pickTarget = createRenderTarget(true);    // 색상으로 선택하기용
+            sceneTarget = createRenderTarget(true);   // 후처리용 장면
+            trailTextures = [createEmptyTexture(), createEmptyTexture()];   // 버퍼 교대용 두 텍스처
+            trailFBO = gl.createFramebuffer();
+        }
+
+        /* =====================================================================
+         * [설계 및 구현 과정 - 13. 이벤트 리스너]
+         * ===================================================================== */
+        function initEvents() {
+            canvas.addEventListener("mousedown", function(event) {
+                const rect = canvas.getBoundingClientRect();
+                const xw = (event.clientX - rect.left) * canvas.width / rect.width;
+                const yw = (event.clientY - rect.top) * canvas.height / rect.height;
+                updateCamera();
+
+                // readPixels는 왼쪽 아래가 (0, 0)이므로 y를 뒤집음
+                const hit = pick(Math.floor(xw), Math.floor(canvas.height - yw));
+                if (hit) { selected = hit; return; }
+
+                // 빈 곳: 윈도우 좌표 → 정규화 장치 좌표 → 월드의 z = 0 평면
+                const xn = -1 + 2 * xw / canvas.width;
+                const yn = -1 + 2 * (canvas.height - yw) / canvas.height;
+                const p = screenToWorld(xn, yn);
+                if (p) addStar(p[0], p[1]);
+            });
+
+            canvas.addEventListener("wheel", function(event) {
+                event.preventDefault();
+                setRadius(camRadius + (event.deltaY > 0 ? 0.3 : -0.3));
+            }, { passive: false });
+
+            bindSlider("pointSlider", v => { numTips = v; document.getElementById("pointValue").textContent = v; });
+            bindSlider("satSlider", v => { numSat = v; document.getElementById("satValue").textContent = v; });
+            bindSlider("speedSlider", v => speed = v);
+            bindSlider("thetaSlider", v => camTheta = v);
+            bindSlider("phiSlider", v => camPhi = v);
+            bindSlider("radiusSlider", v => camRadius = v);
+
+            document.getElementById("projButton").onclick = toggleProjection;
+            document.getElementById("directionButton").onclick = () => direction = -direction;
+            document.getElementById("clearButton").onclick = clearStars;
+            document.getElementById("deleteButton").onclick = () => { if (selected) removeStar(selected); };
+            document.getElementById("reverseButton").onclick = () => { if (selected) selected.dir = -selected.dir; };
+
+            window.addEventListener("keydown", function(event) {
+                if (event.target.tagName === "SELECT") return;
+                const k = event.key;
+                if (event.code === "Space") { event.preventDefault(); direction = -direction; }
+                else if (k === "c" || k === "C") clearStars();
+                else if (k === "Delete" || k === "Backspace") { if (selected) removeStar(selected); }
+                else if (k === "r" || k === "R") { if (selected) selected.dir = -selected.dir; }
+                else if (k === "p" || k === "P") toggleProjection();
+                else if (k === "Escape") selected = null;
+                else if (k === "+" || k === "=") setRadius(camRadius - 0.3);
+                else if (k === "-") setRadius(camRadius + 0.3);
+                else if (k.startsWith("Arrow")) {
+                    event.preventDefault();
+                    if (k === "ArrowLeft")  camPhi = (camPhi + 355) % 360;
+                    if (k === "ArrowRight") camPhi = (camPhi + 5) % 360;
+                    if (k === "ArrowUp")    camTheta = Math.min(70, camTheta + 3);
+                    if (k === "ArrowDown")  camTheta = Math.max(0, camTheta - 3);
+                    document.getElementById("phiSlider").value = camPhi;
+                    document.getElementById("thetaSlider").value = camTheta;
+                }
+            });
+        }
+
+        function bindSlider(id, fn) {
+            document.getElementById(id).oninput = e => fn(parseFloat(e.target.value));
+        }
+        function setRadius(r) {
+            camRadius = Math.min(9, Math.max(2, r));
+            document.getElementById("radiusSlider").value = camRadius;
+        }
+        function toggleProjection() {
+            usePerspective = !usePerspective;
+            document.getElementById("projButton").textContent = (usePerspective ? "원근" : "직교") + " 투영 (P)";
+        }
+
+        function updateStatus() {
+            const sel = selected
+                ? ` · 선택한 별: 끝 ${selected.tips}개, 위성 ${selected.numSat}개${selected.dir < 0 ? " (반대 방향)" : ""}`
+                : "";
+            document.getElementById("status").textContent =
+                `별 ${stars.length}개 · 화면에 그린 별 ${lastDrawn}개 (시야 밖 ${stars.length - lastDrawn}개 건너뜀)${sel}`;
+        }
+
+        // ---------- 유틸리티 함수 ----------
+
+        function setBuffer(name, data) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffers[name]);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+        }
+
+        // 프로그램을 바꿀 때 이전 프로그램의 attribute 연결을 모두 끊고 필요한 것만 다시 연결함
+        function useProgramWith(program, attribs) {
+            for (let i = 0; i < 4; i++) gl.disableVertexAttribArray(i);
+            gl.useProgram(program);
+            attribs.forEach(([name, buf, size]) => {
+                const loc = gl.getAttribLocation(program, name);
+                if (loc < 0) return;
+                gl.bindBuffer(gl.ARRAY_BUFFER, buffers[buf]);
+                gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(loc);
+            });
+        }
+
+        function hexToColor(hex) {
+            return [parseInt(hex.substr(1, 2), 16) / 255.0,
+                    parseInt(hex.substr(3, 2), 16) / 255.0,
+                    parseInt(hex.substr(5, 2), 16) / 255.0, 1.0];
+        }
+
+        // 0~1 사이 값을 무지개색으로 변환 (HSV에서 채도·명도 1인 경우) - 이전 버전과 같음
+        function hueToColor(h) {
+            const k = (n) => (n + h * 6) % 6;
+            const f = (n) => 1 - Math.max(0, Math.min(k(n), 4 - k(n), 1));
+            return [f(5), f(3), f(1), 1.0];
+        }
+
+        function createProgram(vsId, fsId) {
+            const program = gl.createProgram();
+            gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vsId));
+            gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fsId));
+            gl.linkProgram(program);
+            if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+                console.error("프로그램 링크 오류:", gl.getProgramInfoLog(program));
+            return program;
+        }
+
+        function compileShader(type, id) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, document.getElementById(id).text);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+                console.error("쉐이더 컴파일 오류 (" + id + "):", gl.getShaderInfoLog(shader));
+            return shader;
+        }
+    </script>
+</body>
+</html>
